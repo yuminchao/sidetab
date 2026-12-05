@@ -82,17 +82,18 @@ export function createTabRenderer({ list, empty }: TabRendererElements): TabRend
         }
       }
 
-      for (const [index, preparedRow] of prepared.entries()) {
-        const current = list.children[index] ?? null;
-        if (current !== preparedRow.node) {
-          list.insertBefore(preparedRow.node, current);
-        }
-      }
+      // 先移除失效行，避免删除造成索引偏移后重新插入所有后续行，丢失焦点与滚动锚点。
       for (const [id, row] of tabRows) {
         if (!nextTabRows.has(id)) row.remove();
       }
       for (const [id, row] of groupRows) {
         if (!nextGroupRows.has(id)) row.remove();
+      }
+      for (const [index, preparedRow] of prepared.entries()) {
+        const current = list.children[index] ?? null;
+        if (current !== preparedRow.node) {
+          list.insertBefore(preparedRow.node, current);
+        }
       }
       for (const preparedRow of prepared) {
         if (preparedRow.item.kind === "tab") {

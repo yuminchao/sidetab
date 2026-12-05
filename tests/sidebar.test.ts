@@ -205,7 +205,8 @@ async function startSidebar(
 ): Promise<() => void> {
   const cleanup = await startSidebarRaw(fake);
   await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalled());
-  const tabsPromise = fake.methods.query.mock.results.at(-1)?.value;
+  const currentWindow = await fake.methods.getCurrent.mock.results.at(-1)?.value;
+  const tabsPromise = currentWindow.tabs ?? fake.methods.query.mock.results.at(-1)?.value;
   const groupsPromise = fake.methods.groupQuery.mock.results.at(-1)?.value;
   if (!tabsPromise || !groupsPromise) {
     throw new Error("missing initial reconciliation snapshots");
@@ -229,24 +230,66 @@ async function startSidebar(
 }
 
 describe("sidebar lifecycle", () => {
-  it("requests group restoration only after enabled settings load and refreshes restored tabs", async () => {
-    const fake = createFakeChrome({ stored: { groupRestoreSettings: { enabled: true, collapsed: true } } });
-    const restoreGroups = vi.fn(async (windowId: number) => {
-      expect(windowId).toBe(10);
-      fake.setTabs([fakeTab({ id: 99 })]);
-    });
-    const cleanup = await startSidebarRaw({ ...fake, restoreGroups });
-    await vi.waitFor(() => expect(rowIds()).toEqual([99]));
-    expect(restoreGroups).toHaveBeenCalledOnce();
+  it("ungroups all current window members without closing tabs", async () => {
+    const fake = createFakeChrome({ tabs: [fakeTab({ id: 1, groupId: 7 }), fakeTab({ id: 2, index: 1, groupId: 8 }), fakeTab({ id: 3, index: 2 })], groups: [fakeGroup({ id: 7 }), fakeGroup({ id: 8 })] });
+    const cleanup = await startSidebar(fake);
+    await openTabContextMenu(3);
+    click(contextMenuItem("ungroup-all"));
+    await flush();
+    expect(fake.methods.ungroup).toHaveBeenCalledWith([1, 2]);
+    expect(fake.methods.remove).not.toHaveBeenCalled();
     cleanup();
   });
 
-  it("does not request group restoration when the switch is disabled", async () => {
-    const fake = createFakeChrome();
-    const restoreGroups = vi.fn(async () => undefined);
-    const cleanup = await startSidebarRaw({ ...fake, restoreGroups });
+  it("opens an active new tab from the first tab context menu item", async () => {
+    const fake = createFakeChrome({ tabs: [fakeTab({ id: 1, active: true })] });
+    const cleanup = await startSidebar(fake);
+    await openTabContextMenu(1);
+    const item = contextMenuItem("new-tab");
+    expect(item).toBe(document.querySelector(".tab-context-menu:not(.tab-context-submenu) > :first-child"));
+    expect(item.textContent).toBe("新建标签页");
+    item.click();
+    expect(fake.methods.create).toHaveBeenCalledExactlyOnceWith({ active: true });
+    cleanup();
+  });
+
+  it("closes the right-clicked tab rather than the active tab", async () => {
+    const fake = createFakeChrome({ tabs: [fakeTab({ id: 1, active: true }), fakeTab({ id: 2, index: 1 })] });
+    const cleanup = await startSidebar(fake);
+    await openTabContextMenu(2);
+    click(contextMenuItem("close-current"));
     await flush();
-    expect(restoreGroups).not.toHaveBeenCalled();
+    expect(fake.methods.remove).toHaveBeenCalledWith(2);
+    cleanup();
+  });
+  it("captures tab changes while the first window snapshot is pending", async () => {
+    const snapshot = deferred<chrome.windows.Window>();
+    const fake = createFakeChrome();
+    fake.methods.getCurrent.mockReturnValueOnce(snapshot.promise);
+    const started = startSidebarRaw(fake);
+    fake.events.onRemoved.emit(1, { windowId: 10, isWindowClosing: false });
+    fake.events.onCreated.emit(fakeTab({ id: 2, index: 0 }));
+    snapshot.resolve({ id: 10, tabs: [fakeTab({ id: 1 })] } as chrome.windows.Window);
+    const cleanup = await started;
+    await vi.waitFor(() => expect(rowIds()).toEqual([2]));
+    expect(fake.methods.query).not.toHaveBeenCalled();
+    cleanup();
+    for (const event of Object.values(fake.events)) expect(event.listenerCount).toBe(0);
+  });
+  it("does not repeat the populated tab query during startup", async () => {
+    const fake = createFakeChrome({ tabs: [fakeTab({ id: 1, groupId: 7 })], groups: [fakeGroup({ id: 7 })] });
+    const cleanup = await startSidebar(fake);
+    expect(groupRow(7)).toBeTruthy();
+    expect(fake.methods.query).not.toHaveBeenCalled();
+    expect(fake.methods.groupQuery).toHaveBeenCalledOnce();
+    cleanup();
+  });
+  it("ignores legacy automatic restore settings on startup", async () => {
+    const fake = createFakeChrome({ stored: { groupRestoreSettings: { enabled: true, collapsed: true } } });
+    const cleanup = await startSidebarRaw(fake);
+    await flush();
+    expect(fake.methods.storageGet).not.toHaveBeenCalledWith("groupRestoreSettings");
+    expect(fake.methods.create).not.toHaveBeenCalled();
     cleanup();
   });
 
@@ -376,14 +419,12 @@ describe("sidebar lifecycle", () => {
   });
 
   it("replays buffered tab updates over an older snapshot in receive order", async () => {
-    const tabs = deferred<chrome.tabs.Tab[]>();
     const groups = deferred<chrome.tabGroups.TabGroup[]>();
-    const fake = createFakeChrome();
-    fake.methods.query.mockReturnValueOnce(tabs.promise);
+    const fake = createFakeChrome({ tabs: [fakeTab({ id: 1, title: "Older snapshot" })] });
     fake.methods.groupQuery.mockReturnValueOnce(groups.promise);
 
     const started = startSidebar(fake);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalledOnce());
 
     fake.events.onUpdated.emit(
       1,
@@ -395,7 +436,6 @@ describe("sidebar lifecycle", () => {
       { title: "Buffered latest" },
       fakeTab({ id: 1, title: "Buffered latest" }),
     );
-    tabs.resolve([fakeTab({ id: 1, title: "Older snapshot" })]);
     groups.resolve([]);
 
     const cleanup = await started;
@@ -405,10 +445,12 @@ describe("sidebar lifecycle", () => {
   });
 
   it("replays buffered group moves and removals into the final UI order", async () => {
-    const tabs = deferred<chrome.tabs.Tab[]>();
     const groups = deferred<chrome.tabGroups.TabGroup[]>();
-    const fake = createFakeChrome();
-    fake.methods.query.mockReturnValueOnce(tabs.promise);
+    const fake = createFakeChrome({ tabs: [
+      fakeTab({ id: 1, index: 0, groupId: 7, title: "One" }),
+      fakeTab({ id: 2, index: 1, groupId: 8, title: "Two" }),
+      fakeTab({ id: 3, index: 2, groupId: -1, title: "Three" }),
+    ] });
     fake.methods.groupQuery.mockReturnValueOnce(groups.promise);
 
     const started = startSidebarRaw(fake);
@@ -417,11 +459,6 @@ describe("sidebar lifecycle", () => {
     fake.groupEvents.onMoved.emit(fakeGroup({ id: 8, title: "Moved latest" }));
     fake.events.onMoved.emit(2, { windowId: 10, fromIndex: 1, toIndex: 0 });
     fake.groupEvents.onRemoved.emit(fakeGroup({ id: 7, title: "Removed" }));
-    tabs.resolve([
-      fakeTab({ id: 1, index: 0, groupId: 7, title: "One" }),
-      fakeTab({ id: 2, index: 1, groupId: 8, title: "Two" }),
-      fakeTab({ id: 3, index: 2, groupId: -1, title: "Three" }),
-    ]);
     groups.resolve([
       fakeGroup({ id: 7, title: "Older seven" }),
       fakeGroup({ id: 8, title: "Older eight" }),
@@ -509,7 +546,7 @@ describe("sidebar lifecycle", () => {
     const quickGroup = contextMenuItem("group-same-site");
     expectContextMenuItemAvailability("group-same-site", true);
     fake.events.onReplaced.emit(2, 99);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(1));
     const statusBefore = element("status-message").textContent;
     const tabQueriesBefore = fake.methods.query.mock.calls.length;
     const groupQueriesBefore = fake.methods.groupQuery.mock.calls.length;
@@ -551,35 +588,33 @@ describe("sidebar lifecycle", () => {
       .mockResolvedValueOnce([]);
 
     fake.events.onReplaced.emit(2, 1);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(1));
     rejectedTabs.reject(new Error("tab failure"));
     await new Promise((resolve) => setTimeout(resolve, 0));
     fake.methods.get.mockRejectedValueOnce(new Error("replacement missing"));
     fake.events.onReplaced.emit(3, 1);
 
     await vi.waitFor(() => expect(fake.methods.get).toHaveBeenCalledTimes(2));
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(rowIds()).toEqual([4]));
     expect(row(4).querySelector(".tab-title")?.textContent).toBe("Recovered");
     cleanup();
   });
 
-  it("uses the fallback tab query once before a later full reconciliation", async () => {
-    const reconciliation = deferred<chrome.tabs.Tab[]>();
+  it("uses the fallback tab query once without a startup resync", async () => {
     const fallbackTabs = [fakeTab({ id: 1, title: "Fallback" })];
     const fake = createFakeChrome();
     fake.methods.getCurrent.mockResolvedValueOnce({ id: 10 } as chrome.windows.Window);
-    fake.methods.query
-      .mockResolvedValueOnce(fallbackTabs)
-      .mockReturnValueOnce(reconciliation.promise);
+    fake.methods.query.mockResolvedValueOnce(fallbackTabs);
 
     const cleanup = await startSidebarRaw(fake);
 
-    expect(fake.methods.query).toHaveBeenCalledTimes(2);
+    expect(fake.methods.query).toHaveBeenCalledTimes(1);
     expect(fake.methods.query).toHaveBeenNthCalledWith(1, { windowId: 10 });
     expect(row(1).querySelector(".tab-title")?.textContent).toBe("Fallback");
-    reconciliation.resolve([fakeTab({ id: 2, title: "Reconciled" })]);
-    await vi.waitFor(() => expect(rowIds()).toEqual([2]));
+    await flush();
+    expect(rowIds()).toEqual([1]);
+    expect(fake.methods.query).toHaveBeenCalledOnce();
     cleanup();
   });
 
@@ -594,7 +629,7 @@ describe("sidebar lifecycle", () => {
     const cleanup = await startSidebar(fake);
 
     expect(fake.methods.getCurrent).toHaveBeenCalledWith({ populate: true });
-    expect(fake.methods.query).toHaveBeenCalledWith({ windowId: 10 });
+    expect(fake.methods.query).not.toHaveBeenCalled();
     expect(fake.methods.storageGet).toHaveBeenCalledWith("shortcutSettings");
     expect(rowIds()).toEqual([1, 2]);
     expect(element("shortcut-strip").hidden).toBe(false);
@@ -831,7 +866,7 @@ describe("sidebar lifecycle", () => {
   });
 
   it("drains buffered created and attached tabs before one final favicon sync", async () => {
-    const query = deferred<chrome.tabs.Tab[]>();
+    const query = deferred<chrome.tabGroups.TabGroup[]>();
     const attached = deferred<chrome.tabs.Tab>();
     const fake = createFakeChrome({
       stored: enabledShortcuts([
@@ -839,10 +874,10 @@ describe("sidebar lifecycle", () => {
         { id: "wiki", name: "Wiki", url: "https://wiki.example/", icon: "letter" },
       ]),
     });
-    fake.methods.query.mockReturnValueOnce(query.promise);
+    fake.methods.groupQuery.mockReturnValueOnce(query.promise);
     fake.methods.get.mockReturnValueOnce(attached.promise);
     const started = startSidebarRaw(fake);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalledOnce());
 
     fake.events.onCreated.emit(
       fakeTab({
@@ -1050,28 +1085,28 @@ describe("sidebar lifecycle", () => {
     },
   );
 
-  it("subscribes before a deferred query and replays buffered events once over the snapshot", async () => {
-    const query = deferred<chrome.tabs.Tab[]>();
-    const fake = createFakeChrome();
-    fake.methods.query.mockReturnValueOnce(query.promise);
+  it("subscribes before deferred group metadata and replays buffered events once over the snapshot", async () => {
+    const query = deferred<chrome.tabGroups.TabGroup[]>();
+    const fake = createFakeChrome({ tabs: [
+      fakeTab({ id: 1, index: 0, active: true }),
+      fakeTab({ id: 2, index: 1, title: "Two" }),
+      fakeTab({ id: 3, index: 2, title: "Three" }),
+    ] });
+    fake.methods.groupQuery.mockReturnValueOnce(query.promise);
     const list = element("tab-list");
     const replaceChildren = vi.spyOn(list, "replaceChildren");
 
     const started = startSidebarRaw(fake);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledWith({ windowId: 10 }));
+    await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalledWith({ windowId: 10 }));
     for (const event of Object.values(fake.events)) expect(event.listenerCount).toBe(1);
 
     fake.events.onCreated.emit(fakeTab({ id: 3, index: 2, title: "Three" }));
     fake.events.onRemoved.emit(1, { windowId: 10, isWindowClosing: false });
     fake.events.onMoved.emit(3, { windowId: 10, fromIndex: 2, toIndex: 0 });
     fake.events.onActivated.emit({ tabId: 3, windowId: 10 });
-    expect(rowIds()).toEqual([]);
+    expect(rowIds()).toEqual([1, 2, 3]);
 
-    query.resolve([
-      fakeTab({ id: 1, index: 0, active: true }),
-      fakeTab({ id: 2, index: 1, title: "Two" }),
-      fakeTab({ id: 3, index: 2, title: "Three" }),
-    ]);
+    query.resolve([]);
     const cleanup = await started;
     await vi.waitFor(() => expect(rowIds()).toEqual([3, 2]));
     expect(row(3).dataset.active).toBe("true");
@@ -1081,22 +1116,22 @@ describe("sidebar lifecycle", () => {
   });
 
   it("preserves attached event order while its tab lookup is deferred", async () => {
-    const query = deferred<chrome.tabs.Tab[]>();
+    const query = deferred<chrome.tabGroups.TabGroup[]>();
     const attached = deferred<chrome.tabs.Tab>();
-    const fake = createFakeChrome();
-    fake.methods.query.mockReturnValueOnce(query.promise);
+    const fake = createFakeChrome({ tabs: [
+      fakeTab({ id: 1, index: 0 }),
+      fakeTab({ id: 2, index: 1, title: "Two" }),
+    ] });
+    fake.methods.groupQuery.mockReturnValueOnce(query.promise);
     fake.methods.get.mockReturnValueOnce(attached.promise);
     const replaceChildren = vi.spyOn(element("tab-list"), "replaceChildren");
     const started = startSidebarRaw(fake);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalledOnce());
 
     fake.events.onAttached.emit(4, { newWindowId: 10, newPosition: 2 });
     fake.events.onMoved.emit(4, { windowId: 10, fromIndex: 2, toIndex: 0 });
     fake.events.onDetached.emit(4, { oldWindowId: 10, oldPosition: 0 });
-    query.resolve([
-      fakeTab({ id: 1, index: 0 }),
-      fakeTab({ id: 2, index: 1, title: "Two" }),
-    ]);
+    query.resolve([]);
     await flush();
     expect(replaceChildren).not.toHaveBeenCalled();
 
@@ -1108,22 +1143,19 @@ describe("sidebar lifecycle", () => {
   });
 
   it("does not strand a nested microtask event when startup buffering closes", async () => {
-    const tabs = deferred<chrome.tabs.Tab[]>();
     const groups = deferred<chrome.tabGroups.TabGroup[]>();
     const attached = deferred<chrome.tabs.Tab>();
-    const fake = createFakeChrome();
-    fake.methods.query.mockReturnValueOnce(tabs.promise);
+    const fake = createFakeChrome({ tabs: [fakeTab({ id: 1, index: 0, groupId: 7 })] });
     fake.methods.groupQuery.mockReturnValueOnce(groups.promise);
     fake.methods.get.mockReturnValueOnce(attached.promise);
 
     const started = startSidebarRaw(fake);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalledOnce());
     fake.events.onAttached.emit(3, { newWindowId: 10, newPosition: 1 });
     await vi.waitFor(() => expect(fake.methods.get).toHaveBeenCalledWith(3));
     void attached.promise.then(() => {
       queueMicrotask(() => fake.groupEvents.onRemoved.emit(fakeGroup({ id: 7 })));
     });
-    tabs.resolve([fakeTab({ id: 1, index: 0, groupId: 7 })]);
     groups.resolve([fakeGroup({ id: 7 })]);
     await flush();
     attached.resolve(fakeTab({ id: 3, index: 1, groupId: -1 }));
@@ -1135,29 +1167,29 @@ describe("sidebar lifecycle", () => {
     cleanup();
   });
 
-  it.each(["tabs-first", "shortcuts-first"] as const)(
+  it.each(["groups-first", "shortcuts-first"] as const)(
     "keeps the first screen ready when background reads reject %s",
     async (order) => {
-      const query = deferred<chrome.tabs.Tab[]>();
+      const query = deferred<chrome.tabGroups.TabGroup[]>();
       const storage = deferred<Record<string, unknown>>();
       const fake = createFakeChrome();
-      fake.methods.query.mockReturnValueOnce(query.promise);
+      fake.methods.groupQuery.mockReturnValueOnce(query.promise);
       fake.methods.storageGet.mockReturnValueOnce(storage.promise);
       const started = startSidebarRaw(fake);
-      await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalledOnce());
 
-      if (order === "tabs-first") {
-        query.reject(new Error("tabs unavailable"));
+      if (order === "groups-first") {
+        query.reject(new Error("groups unavailable"));
         await flush();
         storage.reject(new Error("storage unavailable"));
       } else {
         storage.reject(new Error("storage unavailable"));
         await flush();
-        query.reject(new Error("tabs unavailable"));
+        query.reject(new Error("groups unavailable"));
       }
       const cleanup = await started;
       await vi.waitFor(() =>
-        expect(element("status-message").textContent).toBe("无法读取快捷网站设置"));
+        expect(element("status-message").textContent).toContain("无法读取快捷网站设置"));
       expect(document.documentElement.dataset.ready).toBe("true");
       for (const event of Object.values(fake.events)) expect(event.listenerCount).toBe(1);
       cleanup();
@@ -1758,7 +1790,7 @@ describe("sidebar lifecycle", () => {
     await flush();
 
     expect(fake.methods.sessionsRestore).toHaveBeenCalledWith("recent-session");
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     expect(row(7)).toBe(rowBefore);
     expect(Array.from(element("tab-list").children)).toEqual(listBefore);
     cleanup();
@@ -1813,7 +1845,7 @@ describe("sidebar lifecycle", () => {
 
     expect(fake.methods.remove).toHaveBeenCalledOnce();
     expect(fake.methods.remove).toHaveBeenCalledWith([4, 5]);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     expect(rowIds()).toEqual([1, 3, 2, 4, 5]);
     expect(row(2).dataset.active).toBe("true");
 
@@ -1833,7 +1865,7 @@ describe("sidebar lifecycle", () => {
 
     expect(fake.methods.remove).toHaveBeenCalledOnce();
     expect(fake.methods.remove).toHaveBeenCalledWith([2, 4, 5]);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     expect(rowIds()).toEqual([1, 3, 2, 4, 5]);
 
     for (const tabId of [2, 4, 5]) {
@@ -1852,7 +1884,7 @@ describe("sidebar lifecycle", () => {
     await flush();
 
     expect(fake.methods.remove).not.toHaveBeenCalled();
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     cleanup();
   });
 
@@ -1875,7 +1907,7 @@ describe("sidebar lifecycle", () => {
 
     expect(fake.methods.remove).toHaveBeenCalledOnce();
     expect(fake.methods.remove).toHaveBeenCalledWith([3, 1]);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     expect(rowIds()).toEqual([2, 3, 1]);
     cleanup();
   });
@@ -1893,7 +1925,7 @@ describe("sidebar lifecycle", () => {
 
     expect(fake.methods.remove).toHaveBeenCalledOnce();
     expect(fake.methods.remove).toHaveBeenCalledWith([4, 5]);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     expect(rowIds()).toEqual([1, 3, 2, 4, 5]);
     cleanup();
   });
@@ -1914,7 +1946,7 @@ describe("sidebar lifecycle", () => {
     await flush();
 
     expect(element("status-message").textContent).toBe(statusBefore);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
   });
 
   it("derives same-site menu availability from ordinary, grouped, pinned, and non-HTTP tabs", async () => {
@@ -2053,7 +2085,7 @@ describe("sidebar lifecycle", () => {
       ),
     );
     expect(rowIds()).toEqual([1, 2]);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     cleanup();
   });
 
@@ -2076,7 +2108,7 @@ describe("sidebar lifecycle", () => {
     await flush();
 
     expect(element("status-message").textContent).toBe(statusBefore);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
   });
 
   it("persists the current tab as a shortcut without Chrome tab actions", async () => {
@@ -2290,7 +2322,7 @@ describe("sidebar lifecycle", () => {
     expect(fake.methods.groupUpdate).not.toHaveBeenCalled();
     expect(latestRows).not.toEqual(rowsBefore);
     expect(rowIds()).toEqual(latestRows);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     cleanup();
   });
 
@@ -2349,7 +2381,7 @@ describe("sidebar lifecycle", () => {
       color: "grey",
     });
     expect(element("status-message").textContent).toBe("");
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     cleanup();
   });
 
@@ -2371,7 +2403,7 @@ describe("sidebar lifecycle", () => {
         "同网站快速分组失败",
       ),
     );
-    expect(fake.methods.query).toHaveBeenCalledTimes(2);
+    expect(fake.methods.query).toHaveBeenCalledTimes(1);
     expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     expect(fake.methods.groupUpdate).not.toHaveBeenCalled();
 
@@ -2402,7 +2434,7 @@ describe("sidebar lifecycle", () => {
     );
     expect(fake.methods.group).toHaveBeenCalledOnce();
     expect(fake.methods.groupUpdate).toHaveBeenCalledOnce();
-    expect(fake.methods.query).toHaveBeenCalledTimes(2);
+    expect(fake.methods.query).toHaveBeenCalledTimes(1);
     expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     expect(groupRow(777).querySelector(".tab-group-title")?.textContent).toBe("未命名分组");
     expect(groupRow(777).dataset.groupColor).toBe("grey");
@@ -2428,7 +2460,7 @@ describe("sidebar lifecycle", () => {
     await flush();
 
     expect(element("status-message").textContent).toBe(statusBefore);
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     expect(fake.methods.groupQuery).toHaveBeenCalledOnce();
   });
 
@@ -2554,7 +2586,7 @@ describe("sidebar lifecycle", () => {
       await vi.waitFor(() => expect(fake.methods.group).toHaveBeenCalledTimes(250));
       expect(list.mock.calls.length).toBeLessThanOrEqual(3);
       expect(get.mock.calls.length).toBeLessThanOrEqual(tabs.length * 4 + 4);
-      expect(fake.methods.query).toHaveBeenCalledOnce();
+      expect(fake.methods.query).not.toHaveBeenCalled();
       expect(fake.methods.groupQuery).toHaveBeenCalledOnce();
     } finally {
       cleanup();
@@ -2761,7 +2793,7 @@ describe("sidebar lifecycle", () => {
     ]));
     await vi.waitFor(() => expect(element("status-message").textContent)
       .toBe("一键分组部分失败"));
-    expect(base.methods.query).toHaveBeenCalledTimes(2);
+    expect(base.methods.query).toHaveBeenCalledTimes(1);
     expect(base.methods.groupQuery).toHaveBeenCalledTimes(2);
     cleanup();
   });
@@ -2838,7 +2870,7 @@ describe("sidebar lifecycle", () => {
     base.setTabs(tabs.map((tab) => ({ ...tab, groupId: 777 })));
     base.methods.get.mockRejectedValueOnce(new Error("replacement missing"));
     base.events.onReplaced.emit(999, 998);
-    await vi.waitFor(() => expect(base.methods.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(base.methods.query).toHaveBeenCalledTimes(1));
     const list = vi.spyOn(TabStore.prototype, "list");
     const get = vi.spyOn(TabStore.prototype, "get");
     list.mockClear();
@@ -2892,7 +2924,7 @@ describe("sidebar lifecycle", () => {
       "smartGroupSession:10": { otherGroupId: 777 },
     }));
     await vi.waitFor(() => expect(element("status-message").textContent).toBe(""));
-    expect(base.methods.query).toHaveBeenCalledOnce();
+    expect(base.methods.query).not.toHaveBeenCalled();
     expect(base.methods.groupQuery).toHaveBeenCalledOnce();
     expect(sessionStorage.set).not.toHaveBeenCalledWith({ "smartGroupSession:10": {} });
 
@@ -2906,7 +2938,7 @@ describe("sidebar lifecycle", () => {
     expectContextMenuItemAvailability("group-all", false);
     base.methods.get.mockRejectedValueOnce(new Error("replacement missing"));
     base.events.onReplaced.emit(99, 98);
-    await vi.waitFor(() => expect(base.methods.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(base.methods.query).toHaveBeenCalledTimes(1));
     await flush();
 
     base.events.onCreated.emit(fakeTab({
@@ -2988,7 +3020,7 @@ describe("sidebar lifecycle", () => {
     ]);
     base.methods.get.mockRejectedValueOnce(new Error("replacement missing"));
     base.events.onReplaced.emit(99, 98);
-    await vi.waitFor(() => expect(base.methods.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(base.methods.query).toHaveBeenCalledTimes(1));
 
     base.events.onCreated.emit(fakeTab({
       id: 3,
@@ -3063,7 +3095,7 @@ describe("sidebar lifecycle", () => {
     await vi.waitFor(() => expect(element("tab-group-error").textContent).toContain("分组已创建"));
     expect(dialog.open).toBe(true);
     expect(fake.methods.group).toHaveBeenCalledOnce();
-    expect(fake.methods.query).toHaveBeenCalledTimes(2);
+    expect(fake.methods.query).toHaveBeenCalledTimes(1);
     expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
 
     form.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
@@ -3099,7 +3131,7 @@ describe("sidebar lifecycle", () => {
     form.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
     await vi.waitFor(() => {
       expect(element("tab-group-error").textContent).toContain("分组已创建");
-      expect(fake.methods.query).toHaveBeenCalledTimes(2);
+      expect(fake.methods.query).toHaveBeenCalledTimes(1);
       expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     });
 
@@ -3135,7 +3167,7 @@ describe("sidebar lifecycle", () => {
     click(contextMenuItem("add-to-group"));
     click(document.querySelector(".tab-context-submenu [data-group-id='7']")!);
     await vi.waitFor(() => {
-      expect(fake.methods.query).toHaveBeenCalledTimes(2);
+      expect(fake.methods.query).toHaveBeenCalledTimes(1);
       expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     });
 
@@ -3161,7 +3193,7 @@ describe("sidebar lifecycle", () => {
     expect(rowIds()).toEqual([2, 1]);
     expect(row(2).querySelector(".tab-title")?.textContent).toBe("Live title");
     expect(groupRow(7).querySelector(".tab-group-title")?.textContent).toBe("Live latest");
-    expect(fake.methods.query).toHaveBeenCalledTimes(2);
+    expect(fake.methods.query).toHaveBeenCalledTimes(1);
     expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     cleanup();
   });
@@ -3188,7 +3220,7 @@ describe("sidebar lifecycle", () => {
       await openTabContextMenu(1);
       click(contextMenuItem("add-to-group"));
       click(document.querySelector(".tab-context-submenu [data-group-id='7']")!);
-      await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(1));
       fake.events.onAttached.emit(3, { newWindowId: 10, newPosition: 2 });
       await vi.waitFor(() => expect(fake.methods.get).toHaveBeenCalledWith(3));
       void attached.promise.then(() => {
@@ -3254,7 +3286,7 @@ describe("sidebar lifecycle", () => {
     await openTabContextMenu(1);
     click(contextMenuItem("add-to-group"));
     click(document.querySelector(".tab-context-submenu [data-group-id='7']")!);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(1));
     fake.events.onAttached.emit(4, { newWindowId: 10, newPosition: 3 });
     await vi.waitFor(() => expect(fake.methods.get).toHaveBeenCalledWith(4));
     firstTabs.resolve([
@@ -3268,17 +3300,17 @@ describe("sidebar lifecycle", () => {
     await openTabContextMenu(2);
     click(contextMenuItem("remove-from-group"));
     await flush();
-    expect(fake.methods.query).toHaveBeenCalledTimes(2);
+    expect(fake.methods.query).toHaveBeenCalledTimes(1);
     attached.resolve(fakeTab({ id: 4, index: 3, groupId: -1 }));
 
     await vi.waitFor(() => {
-      expect(fake.methods.query).toHaveBeenCalledTimes(3);
+      expect(fake.methods.query).toHaveBeenCalledTimes(2);
       expect(fake.methods.groupQuery).toHaveBeenCalledTimes(3);
     });
     await openTabContextMenu(3);
     click(contextMenuItem("remove-from-group"));
     await flush();
-    expect(fake.methods.query).toHaveBeenCalledTimes(3);
+    expect(fake.methods.query).toHaveBeenCalledTimes(2);
     expect(fake.methods.groupQuery).toHaveBeenCalledTimes(3);
 
     secondTabs.resolve([
@@ -3291,7 +3323,7 @@ describe("sidebar lifecycle", () => {
     await vi.waitFor(() => {
       expect(row(1).querySelector(".tab-title")?.textContent).toBe("Second snapshot");
     });
-    expect(fake.methods.query).toHaveBeenCalledTimes(3);
+    expect(fake.methods.query).toHaveBeenCalledTimes(2);
     expect(fake.methods.groupQuery).toHaveBeenCalledTimes(3);
     cleanup();
   });
@@ -3354,7 +3386,7 @@ describe("sidebar lifecycle", () => {
     click(contextMenuItem("remove-from-group"));
 
     await vi.waitFor(() => {
-      expect(fake.methods.query).toHaveBeenCalledTimes(2);
+      expect(fake.methods.query).toHaveBeenCalledTimes(1);
       expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     });
     fake.events.onUpdated.emit(
@@ -3367,7 +3399,7 @@ describe("sidebar lifecycle", () => {
     resyncGroups.resolve([fakeGroup({ id: 7 })]);
     await flush();
 
-    expect(fake.methods.query).toHaveBeenCalledTimes(2);
+    expect(fake.methods.query).toHaveBeenCalledTimes(1);
     expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     expect(rowIds()).toEqual([1, 2]);
     await vi.waitFor(() => {
@@ -3515,6 +3547,27 @@ describe("sidebar lifecycle", () => {
     cleanup();
   });
 
+  it("dispatches group sleep using fresh group membership", async () => {
+    const fake = createFakeChrome({
+      tabs: [fakeTab({ id: 2, groupId: 7 })],
+      groups: [fakeGroup({ id: 7 })],
+    });
+    const discard = vi.fn().mockResolvedValue({});
+    Object.assign(fake.tabs, { discard });
+    const cleanup = await startSidebar(fake);
+    fake.methods.query.mockResolvedValueOnce([
+      fakeTab({ id: 2, groupId: 7, active: false }),
+      fakeTab({ id: 3, groupId: 7, active: false }),
+      fakeTab({ id: 4, groupId: 7, active: true }),
+    ]);
+    openGroupContextMenu(7);
+    click(expectGroupContextMenuItemAvailable("sleep"));
+    await flush();
+    expect(fake.methods.query).toHaveBeenLastCalledWith({ groupId: 7 });
+    expect(discard.mock.calls).toEqual([[2], [3]]);
+    cleanup();
+  });
+
   it("does not open close-group while the group is busy", async () => {
     const pending = deferred<void>();
     const fake = createFakeChrome({
@@ -3545,7 +3598,7 @@ describe("sidebar lifecycle", () => {
 
     openGroupContextMenu(7);
     click(groupContextMenuItem("close"));
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(1));
     expect(element("status-message").textContent).toContain("无法关闭标签组");
     cleanup();
   });
@@ -3591,7 +3644,7 @@ describe("sidebar lifecycle", () => {
       expect(element("status-message").textContent).toContain(
         "标签页已创建，但无法加入分组",
       );
-      expect(fake.methods.query).toHaveBeenCalledTimes(2);
+      expect(fake.methods.query).toHaveBeenCalledTimes(1);
       expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     });
     expect(fake.methods.create).toHaveBeenCalledOnce();
@@ -3613,7 +3666,7 @@ describe("sidebar lifecycle", () => {
       expect(element("status-message").textContent).toContain(
         "无法在分组中新建标签页",
       );
-      expect(fake.methods.query).toHaveBeenCalledTimes(2);
+      expect(fake.methods.query).toHaveBeenCalledTimes(1);
     });
     expect(fake.methods.group).not.toHaveBeenCalled();
 
@@ -3628,7 +3681,7 @@ describe("sidebar lifecycle", () => {
     );
     await vi.waitFor(() => {
       expect(element("tab-group-rename-error").textContent).toBe("无法重命名标签组");
-      expect(fake.methods.query).toHaveBeenCalledTimes(3);
+      expect(fake.methods.query).toHaveBeenCalledTimes(2);
       expect(fake.methods.groupQuery).toHaveBeenCalledTimes(3);
     });
     expect(dialog.open).toBe(true);
@@ -3733,7 +3786,7 @@ describe("sidebar lifecycle", () => {
     await flush();
 
     expect(element("status-message").textContent).toBe("");
-    expect(fake.methods.query).toHaveBeenCalledOnce();
+    expect(fake.methods.query).not.toHaveBeenCalled();
     expect(document.querySelector(".tab-group-context-menu")).toBeNull();
     expect(element<HTMLDialogElement>("tab-group-rename-dialog").open).toBe(false);
   });
@@ -3834,7 +3887,7 @@ describe("sidebar lifecycle", () => {
     groupRow(7).dispatchEvent(new Event("drop", { bubbles: true, cancelable: true }));
 
     await vi.waitFor(() => {
-      expect(fake.methods.query).toHaveBeenCalledTimes(2);
+      expect(fake.methods.query).toHaveBeenCalledTimes(1);
       expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     });
     expect(fake.methods.group).toHaveBeenCalledOnce();
@@ -4048,45 +4101,39 @@ describe("sidebar lifecycle", () => {
   });
 
   it("replays a replacement over an older startup snapshot", async () => {
-    const snapshot = deferred<chrome.tabs.Tab[]>();
+    const snapshot = deferred<chrome.tabGroups.TabGroup[]>();
     const fake = createFakeChrome({
       tabs: [fakeTab({ id: 1, index: 0, title: "Old" }), fakeTab({ id: 2, index: 1, title: "Two" })],
     });
-    fake.methods.query.mockReturnValueOnce(snapshot.promise);
-    const started = startSidebar(fake);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledOnce());
+    fake.methods.groupQuery.mockReturnValueOnce(snapshot.promise);
+    const started = startSidebarRaw(fake);
+    await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalledOnce());
     fake.setTabs([
       fakeTab({ id: 3, index: 0, title: "Replacement" }),
       fakeTab({ id: 2, index: 1, title: "Two" }),
     ]);
 
     fake.events.onReplaced.emit(3, 1);
-    snapshot.resolve([
-      fakeTab({ id: 1, index: 0, title: "Old" }),
-      fakeTab({ id: 2, index: 1, title: "Two" }),
-    ]);
+    snapshot.resolve([]);
     const cleanup = await started;
     await vi.waitFor(() => expect(rowIds()).toEqual([3, 2]));
     cleanup();
   });
 
   it("keeps a buffered close after its deferred replacement lookup", async () => {
-    const snapshot = deferred<chrome.tabs.Tab[]>();
+    const snapshot = deferred<chrome.tabGroups.TabGroup[]>();
     const replacement = deferred<chrome.tabs.Tab>();
     const fake = createFakeChrome({
       tabs: [fakeTab({ id: 1, index: 0, title: "Old" }), fakeTab({ id: 2, index: 1, title: "Two" })],
     });
-    fake.methods.query.mockReturnValueOnce(snapshot.promise);
+    fake.methods.groupQuery.mockReturnValueOnce(snapshot.promise);
     fake.methods.get.mockReturnValueOnce(replacement.promise);
-    const started = startSidebar(fake);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledOnce());
+    const started = startSidebarRaw(fake);
+    await vi.waitFor(() => expect(fake.methods.groupQuery).toHaveBeenCalledOnce());
 
     fake.events.onReplaced.emit(3, 1);
     fake.events.onRemoved.emit(3, { windowId: 10, isWindowClosing: false });
-    snapshot.resolve([
-      fakeTab({ id: 1, index: 0, title: "Old" }),
-      fakeTab({ id: 2, index: 1, title: "Two" }),
-    ]);
+    snapshot.resolve([]);
     await flush();
     replacement.resolve(fakeTab({ id: 3, index: 0, title: "Replacement" }));
     const cleanup = await started;
@@ -4103,12 +4150,12 @@ describe("sidebar lifecycle", () => {
 
     fake.events.onReplaced.emit(3, 1);
     fake.events.onReplaced.emit(4, 1);
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(1));
     expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
     resync.resolve([fakeTab({ id: 1 })]);
     await flush();
 
-    expect(fake.methods.query).toHaveBeenCalledTimes(2);
+    expect(fake.methods.query).toHaveBeenCalledTimes(1);
     cleanup();
   });
 
@@ -4328,7 +4375,7 @@ describe("sidebar lifecycle", () => {
     const sidebarModule = await import("../src/sidepanel/sidebar");
     expect(sidebarModule).not.toHaveProperty("bootstrapSidebar");
     expect(fake.methods.getCurrent).toHaveBeenCalledOnce();
-    expect(fake.methods.storageGet).toHaveBeenCalledTimes(3);
+    expect(fake.methods.storageGet).toHaveBeenCalledTimes(2);
     expect(fake.methods.storageGet).toHaveBeenCalledWith("shortcutSettings");
     expect(fake.methods.storageGet).toHaveBeenCalledWith("shortcutFaviconCacheV1");
     window.dispatchEvent(new Event("pagehide"));
@@ -4373,10 +4420,8 @@ describe("sidebar lifecycle", () => {
   });
 
   it("auto entry ignores late tab and group reconciliation after pagehide", async () => {
-    const tabs = deferred<chrome.tabs.Tab[]>();
     const groups = deferred<chrome.tabGroups.TabGroup[]>();
     const fake = createFakeChrome();
-    fake.methods.query.mockReturnValueOnce(tabs.promise);
     fake.methods.groupQuery.mockReturnValueOnce(groups.promise);
     vi.stubGlobal("chrome", {
       tabs: fake.tabs,
@@ -4391,12 +4436,11 @@ describe("sidebar lifecycle", () => {
 
     await import("../src/sidepanel/sidebar");
     await vi.waitFor(() => {
-      expect(fake.methods.query).toHaveBeenCalledWith({ windowId: 10 });
+      expect(fake.methods.query).not.toHaveBeenCalled();
       expect(fake.methods.groupQuery).toHaveBeenCalledWith({ windowId: 10 });
     });
     expect(document.documentElement.dataset.ready).toBe("true");
     window.dispatchEvent(new Event("pagehide"));
-    tabs.resolve([fakeTab({ id: 2, groupId: 7 })]);
     groups.resolve([fakeGroup({ id: 7 })]);
     await new Promise((resolve) => setTimeout(resolve, 0));
 

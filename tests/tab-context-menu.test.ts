@@ -83,10 +83,11 @@ describe("tab context menu", () => {
     expect(popup.style.top).toBe(`${window.innerHeight - 90}px`);
     expect(document.querySelectorAll(".tab-context-menu:not(.tab-context-submenu)")).toHaveLength(1);
     expect(document.querySelectorAll(".tab-context-submenu")).toHaveLength(1);
-    expect(popup.children).toHaveLength(18);
+    expect(popup.children).toHaveLength(21);
     expect(Array.from(popup.children, (item) => item instanceof HTMLButtonElement
       ? item.dataset.menuAction
       : item.className)).toEqual([
+      "new-tab",
       "duplicate",
       "set-pinned",
       "add-bookmark",
@@ -97,10 +98,12 @@ describe("tab context menu", () => {
       "remove-from-group",
       "group-same-site",
       "group-all",
+      "ungroup-all",
       "tab-context-separator",
       "dissolve-tree",
       "delete-subtree",
       "tab-context-separator",
+      "close-current",
       "close-below",
       "close-above",
       "close-same-site",
@@ -124,10 +127,12 @@ describe("tab context menu", () => {
         (item) => item.hidden ? null : item.textContent,
       ).filter(Boolean),
     ).toEqual([
+      "新建标签页",
       "复制标签页",
       "固定标签",
       "设为快捷网站",
       "添加到分组",
+      "关闭当前标签页",
     ]);
     expect(document.activeElement).toBe(duplicate);
 
@@ -245,10 +250,13 @@ describe("tab context menu", () => {
       action: item instanceof HTMLButtonElement ? item.dataset.menuAction : undefined,
       role: item.getAttribute("role"),
     }))).toEqual([
+      { action: "new-tab", role: "menuitem" },
       { action: "set-pinned", role: "menuitem" },
       { action: "add-shortcut", role: "menuitem" },
       { action: undefined, role: "separator" },
       { action: "add-to-group", role: "menuitem" },
+      { action: undefined, role: "separator" },
+      { action: "close-current", role: "menuitem" },
     ]);
     expect(visibleItems[0]?.getAttribute("role")).not.toBe("separator");
     expect(visibleItems.at(-1)?.getAttribute("role")).not.toBe("separator");
@@ -334,6 +342,7 @@ describe("tab context menu", () => {
     context(row(2));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement).toBe(
       popup.querySelector("[data-menu-action='add-shortcut']"),
     );
@@ -367,6 +376,7 @@ describe("tab context menu", () => {
 
     context(row(2));
     await vi.waitFor(() => expect(row(2).dataset.contextSelected).toBe("true"));
+    popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement).toBe(addBookmark);
@@ -643,7 +653,7 @@ describe("tab context menu", () => {
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='add-to-group']"));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='duplicate']"));
+    expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='close-current']"));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
     expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='add-to-group']"));
     menu.destroy();
@@ -672,6 +682,8 @@ describe("tab context menu", () => {
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement).toBe(addToGroup);
     groupSameSite.focus();
+    popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='close-current']"));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement).toBe(closeBelow);
     menu.destroy();
@@ -851,7 +863,7 @@ describe("tab context menu", () => {
     const popup = document.querySelector<HTMLElement>(".tab-context-menu")!;
 
     context(row(1));
-    for (let index = 0; index < 4; index += 1) {
+    for (let index = 0; index < 6; index += 1) {
       popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     }
     expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='close-below']"));
@@ -884,7 +896,7 @@ describe("tab context menu", () => {
 
     popup.querySelector<HTMLButtonElement>("[data-menu-action='close-below']")!.focus();
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='duplicate']"));
+    expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='new-tab']"));
     menu.destroy();
   });
 
@@ -969,6 +981,8 @@ describe("tab context menu", () => {
     );
     row(1).dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true }));
     const popup = document.querySelector<HTMLElement>(".tab-context-menu")!;
+    expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='new-tab']"));
+    popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement).toBe(popup.querySelector("[data-menu-action='set-pinned']"));
     popup.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));

@@ -19,7 +19,9 @@ import { getClosableTabsAbove, getClosableTabsBelow } from "./tab-close-model";
 import { createTabContextMenu } from "./tab-context-menu";
 import { createTabDragController } from "./tab-drag-controller";
 import { subscribeToTabEvents } from "./tab-events";
+import { bufferStartupTabEvents } from "./startup-tab-events";
 import { createTabGroupActions } from "./tab-group-actions";
+import { discardTabGroup } from "./tab-group-sleep";
 import { createTabGroupContextMenu } from "./tab-group-context-menu";
 import { createTabGroupDialog } from "./tab-group-dialog";
 import { subscribeToTabGroupEvents } from "./tab-group-events";
@@ -66,7 +68,6 @@ import {
 import { createTabIdReplacementMap, type ReadonlyTabIdReplacementMap } from "./tab-id-replacement";
 import { createTabUpdateScheduler } from "./tab-update-scheduler";
 import { createFloatingBallSettingsStore } from "../floating-ball/settings";
-import { createRestoreSettingsStore } from "../group-restore/settings";
 
 export type SidebarDependencies = {
   tabs: typeof chrome.tabs;
@@ -89,7 +90,6 @@ export type SidebarDependencies = {
   search: Pick<typeof chrome.search, "query">;
   sessions: SessionsApi;
   document: Document;
-  restoreGroups?(windowId: number): Promise<void>;
 };
 
 function resolveFlatTabDrop(request: TabTreeDropRequest): TabDropTarget | undefined {
@@ -206,7 +206,6 @@ async function startSidebarInternal(
   const groupActions = createTabGroupActions(deps.tabs, deps.tabGroups);
   const shortcutStore = createShortcutStore(deps.storage);
   const floatingBallStore = createFloatingBallSettingsStore(deps.storage);
-  const restoreSettingsStore = createRestoreSettingsStore(deps.storage);
   const treeSessionStore = createTabTreeSessionStore(deps.sessionStorage);
   const smartGroupSessionStore = createSmartGroupSessionStore(deps.sessionStorage ?? {
     get: async () => ({}),
@@ -220,6 +219,7 @@ async function startSidebarInternal(
   let currentWindowId: number | undefined;
   let unsubscribeTabs: () => void = () => undefined;
   let unsubscribeGroups: () => void = () => undefined;
+  let startupEvents: ReturnType<typeof bufferStartupTabEvents> | undefined;
   let bufferingEvents = false;
   let faviconMapSignature: string | undefined;
   const bufferedEvents: Array<Promise<() => void>> = [];
@@ -233,7 +233,6 @@ async function startSidebarInternal(
   const bufferedAttachedTabs = new WeakSet<chrome.tabs.Tab>();
   const bufferedReplacementTabs = new WeakSet<chrome.tabs.Tab>();
   let shortcutSettingsReady = false;
-  let restoreGroupsEnabled = false;
   let treeSessionReady = false;
   let tabsReady = false;
   let shortcutSettings = createDefaultShortcutSettings();
@@ -510,8 +509,6 @@ async function startSidebarInternal(
       fontSize: elements.tabTitleFontSize,
       contentTreeEnabled: elements.contentTreeEnabled,
       floatingBallEnabled: elements.floatingBallEnabled,
-      restoreEnabled: deps.document.querySelector<HTMLInputElement>("#group-restore-enabled") ?? undefined,
-      restoreCollapsed: deps.document.querySelector<HTMLSelectElement>("#group-restore-state") ?? undefined,
       editor: elements.shortcutEditor,
       error: elements.shortcutError,
       add: elements.shortcutAdd,
@@ -581,14 +578,6 @@ async function startSidebarInternal(
         shortcutRenderer.setFloatingBallEnabled(enabled);
         if (enabled && typeof chrome !== "undefined") {
           void chrome.runtime.sendMessage({ type: "floating-ball/ensure-injected" }).catch(() => undefined);
-        }
-      },
-      async onRestoreSettingsSave(settings) {
-        if (!deps.document.getElementById("group-restore-enabled")) return;
-        await restoreSettingsStore.save(settings);
-        if (typeof chrome !== "undefined" && currentWindowId !== undefined) {
-          const response = await chrome.runtime.sendMessage({ type: "group-restore/settings-saved", windowId: currentWindowId });
-          if (response?.error) throw new Error(response.error);
         }
       },
     },
@@ -668,7 +657,10 @@ async function startSidebarInternal(
     void smartGroupSessionStore.clearOtherGroup(confirmation.windowId).catch(() => undefined);
   };
 
-  const resyncTabsAndGroups = (reportInitialGroupFailure = false): Promise<void> => {
+  const resyncTabsAndGroups = (
+    reportInitialGroupFailure = false,
+    initialTabs?: chrome.tabs.Tab[],
+  ): Promise<void> => {
     if (resyncPromise) {
       if (resyncPhase === "replaying") {
         resyncFollowUpRequested = true;
@@ -687,13 +679,14 @@ async function startSidebarInternal(
           resyncPhase = "querying";
           bufferingEvents = true;
           const tabsSnapshot = Promise.resolve().then(() =>
-            deps.tabs.query({ windowId }));
+            initialTabs ?? deps.tabs.query({ windowId }));
           const groupsSnapshot = Promise.resolve().then(() =>
             deps.tabGroups.query({ windowId }));
           const [tabsResult, groupsResult] = await Promise.allSettled([
             tabsSnapshot,
             groupsSnapshot,
           ]);
+          initialTabs = undefined;
           if (!active || currentWindowId !== windowId) break;
           let snapshotApplied = false;
           if (tabsResult.status === "fulfilled") {
@@ -1041,6 +1034,9 @@ async function startSidebarInternal(
           canGroupAll: ready && !busy
             && allPlan !== undefined
             && !planHasOrdinaryGroupConflict(allPlan),
+          canUngroupAll: ready && !busy && groupCommandBusy.size === 0
+            && groupTabBusy.size === 0 && groupToggleBusy.size === 0
+            && tabs.some((item) => item.groupId >= 0),
           canManageGroupMembership: currentWindowId !== undefined
             && !smartGroupingBusy
             && !groupTabBusy.has(id),
@@ -1056,6 +1052,25 @@ async function startSidebarInternal(
         : bookmarkActions.canAdd(tab),
       onBeforeOpen: () => groupContextMenu?.close(),
       onCommand(command) {
+        if (command.action === "new-tab") {
+          onNewTabClick();
+          return;
+        }
+        if (command.action === "close-current") {
+          if (tabStore.get(command.tabId)) runTabOperation(tabActions.close(command.tabId));
+          return;
+        }
+        if (command.action === "ungroup-all") {
+          if (!isSmartGroupingReady() || smartGroupingBusy || groupCommandBusy.size
+            || groupTabBusy.size || groupToggleBusy.size) return;
+          tabUpdateScheduler?.flushNow();
+          const ids = tabStore.list().filter((tab) => tab.groupId >= 0).map((tab) => tab.id);
+          if (!ids.length) return;
+          smartGroupingBusy = true;
+          runTabOperation(groupActions.dissolve(ids), () => { smartGroupingBusy = false; },
+            () => { void resyncTabsAndGroups(); });
+          return;
+        }
         if (command.action === "add-bookmark") {
           const latestTab = tabStore.get(command.tabId);
           if (
@@ -1279,6 +1294,11 @@ async function startSidebarInternal(
         if (!group) return;
         if (command.action === "rename") {
           groupRenameDialog.open(group.id, group.title);
+          return;
+        }
+        if (command.action === "sleep") {
+          void executeGroupCommand(group.id, () => discardTabGroup(deps.tabs, group.id))
+            .catch(() => undefined);
           return;
         }
         if (command.action === "new-tab") {
@@ -1573,6 +1593,7 @@ async function startSidebarInternal(
     groupMovesCompletedByEvent.clear();
     unsubscribeTabs();
     unsubscribeGroups();
+    startupEvents?.destroy();
     tabUpdateScheduler?.destroy();
     bufferingEvents = false;
     bufferedEvents.length = 0;
@@ -2005,7 +2026,7 @@ async function startSidebarInternal(
     },
   };
 
-  const subscribeWithBufferedAsyncEvents = (windowId: number): (() => void) => {
+  const subscribeWithBufferedAsyncEvents = (windowId: number, source = deps.tabs): (() => void) => {
     type AttachedListener = Parameters<typeof deps.tabs.onAttached.addListener>[0];
     type ReplacedListener = Parameters<typeof deps.tabs.onReplaced.addListener>[0];
     const attachedListeners = new Map<AttachedListener, AttachedListener>();
@@ -2035,12 +2056,12 @@ async function startSidebarInternal(
           listener(tabId, attachInfo);
         };
         attachedListeners.set(listener, wrapped);
-        deps.tabs.onAttached.addListener(wrapped);
+        source.onAttached.addListener(wrapped);
       },
       removeListener(listener: AttachedListener): void {
         const wrapped = attachedListeners.get(listener);
         if (wrapped) {
-          deps.tabs.onAttached.removeListener(wrapped);
+          source.onAttached.removeListener(wrapped);
           attachedListeners.delete(listener);
         }
       },
@@ -2054,12 +2075,12 @@ async function startSidebarInternal(
           listener(addedTabId, removedTabId);
         };
         replacedListeners.set(listener, wrapped);
-        deps.tabs.onReplaced.addListener(wrapped);
+        source.onReplaced.addListener(wrapped);
       },
       removeListener(listener: ReplacedListener): void {
         const wrapped = replacedListeners.get(listener);
         if (wrapped) {
-          deps.tabs.onReplaced.removeListener(wrapped);
+          source.onReplaced.removeListener(wrapped);
           replacedListeners.delete(listener);
         }
       },
@@ -2103,7 +2124,7 @@ async function startSidebarInternal(
       }
     };
 
-    const tabsApi = new Proxy(deps.tabs, {
+    const tabsApi = new Proxy(source, {
       get(target, property, receiver) {
         if (property === "onAttached") return wrappedOnAttached;
         if (property === "onReplaced") return wrappedOnReplaced;
@@ -2139,22 +2160,12 @@ async function startSidebarInternal(
       (cache) => ({ cache, error: "" }),
       () => ({ cache: new Map<string, string>(), error: "无法读取快捷网站图标缓存" }),
     ),
-    restoreSettingsStore.load().then(
-      (settings) => {
-        if (active) {
-          restoreGroupsEnabled = settings.enabled;
-          shortcutRenderer.setRestoreSettings(settings);
-        }
-        return "";
-      },
-      () => "无法读取分组恢复设置",
-    ),
-  ]).then(([settingsResult, cacheResult, restoreError]) => {
+  ]).then(([settingsResult, cacheResult]) => {
     if (!active) return;
     faviconCacheStore.prune(createShortcutOrigins(settingsResult.settings));
     const cache = faviconCacheStore.snapshot();
     finishShortcutLoad(settingsResult.settings, cache);
-    const message = [settingsResult.error, cacheResult.error, restoreError].filter(Boolean).join("；");
+    const message = [settingsResult.error, cacheResult.error].filter(Boolean).join("；");
     setStatus("shortcuts", message);
     flushFaviconCache();
   }).catch(() => {
@@ -2162,6 +2173,7 @@ async function startSidebarInternal(
   });
 
   try {
+    startupEvents = bufferStartupTabEvents(deps.tabs);
     const currentWindow = await deps.windows.getCurrent({ populate: true });
     if (!active) return cleanup;
     const windowId = currentWindow.id;
@@ -2223,21 +2235,17 @@ async function startSidebarInternal(
     reportStartupTiming("ready");
 
     bufferingEvents = true;
-    unsubscribeTabs = subscribeWithBufferedAsyncEvents(windowId);
+    unsubscribeTabs = subscribeWithBufferedAsyncEvents(windowId, startupEvents.api);
     unsubscribeGroups = subscribeToTabGroupEvents(
       deps.tabGroups,
       windowId,
       groupEventHandlers,
     );
-    void resyncTabsAndGroups(true);
-    if (deps.restoreGroups) {
-      void loadShortcuts.then(async () => {
-        if (!active || !restoreGroupsEnabled) return;
-        await deps.restoreGroups!(windowId);
-        if (active) await resyncTabsAndGroups();
-      }).catch(() => setStatus("operation", "无法恢复分组，请重新打开侧边栏重试"));
-    }
+    // 首次只补齐分组元数据，复用窗口已返回的标签；操作失败后的重同步仍查询 Chrome。
+    void resyncTabsAndGroups(true, tabs);
+    startupEvents.replay();
   } catch {
+    startupEvents?.destroy();
     if (active) {
       setStatus("tabs", "无法读取当前窗口的标签页");
     }
@@ -2460,9 +2468,5 @@ if (typeof chrome !== "undefined" && typeof document !== "undefined") {
     storage: chrome.storage.local,
     sessionStorage: chrome.storage.session,
     document,
-    async restoreGroups(windowId) {
-      const response = await chrome.runtime.sendMessage({ type: "group-restore/open", windowId });
-      if (response?.error) throw new Error(response.error);
-    },
   }, window);
 }

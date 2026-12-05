@@ -7,6 +7,11 @@ const document = new DOMParser().parseFromString(
 );
 
 describe("side panel settings markup", () => {
+  it("does not offer removed group restoration controls", () => {
+    expect(document.querySelector("#group-restore-heading")).toBeNull();
+    expect(document.querySelector("#group-restore-enabled")).toBeNull();
+    expect(document.querySelector("#group-restore-state")).toBeNull();
+  });
   it("provides one disabled-by-default content tree toggle", () => {
     const toggle = document.querySelector<HTMLInputElement>("#content-tree-enabled");
     const label = document.querySelector<HTMLLabelElement>(

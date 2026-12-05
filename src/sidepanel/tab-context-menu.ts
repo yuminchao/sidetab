@@ -2,6 +2,9 @@ import { isValidTabGroupId, type TabGroupViewModel } from "./tab-group-model";
 import type { TabViewModel } from "./tab-model";
 
 export type TabContextCommand =
+  | { action: "new-tab" }
+  | { action: "ungroup-all"; tabId: number }
+  | { action: "close-current"; tabId: number }
   | { action: "duplicate"; tabId: number }
   | { action: "set-pinned"; tabId: number; pinned: boolean }
   | { action: "add-bookmark"; tabId: number }
@@ -27,6 +30,7 @@ export type TabContextMenuContext = {
   canOpenAllShortcuts?: boolean;
   canQuickGroupSameSite: boolean;
   canGroupAll: boolean;
+  canUngroupAll?: boolean;
   canManageGroupMembership: boolean;
   canCloseOtherSameSite: boolean;
   canDissolveTree?: boolean;
@@ -54,6 +58,7 @@ export function createTabContextMenu(
   submenu.setAttribute("role", "menu");
   submenu.hidden = true;
 
+  const newTab = createItem("new-tab", "新建标签页");
   const duplicate = createItem("duplicate", "复制标签页");
   const setPinned = createItem("set-pinned", "固定标签");
   const addBookmark = createItem("add-bookmark", "添加到收藏夹");
@@ -64,6 +69,8 @@ export function createTabContextMenu(
   addToGroup.setAttribute("aria-expanded", "false");
   const groupSameSite = createItem("group-same-site", "同网站快速分组");
   const groupAll = createItem("group-all", "一键分组");
+  const ungroupAll = createItem("ungroup-all", "一键解除分组");
+  const closeCurrent = createItem("close-current", "关闭当前标签页");
   const closeSameSite = createItem("close-same-site", "关闭其他同类网站标签页");
   const treeSeparator = elements.document.createElement("div");
   treeSeparator.className = "tab-context-separator";
@@ -84,6 +91,7 @@ export function createTabContextMenu(
     "打开最近关闭标签页",
   );
   menu.append(
+    newTab,
     duplicate,
     setPinned,
     addBookmark,
@@ -94,10 +102,12 @@ export function createTabContextMenu(
     removeFromGroup,
     groupSameSite,
     groupAll,
+    ungroupAll,
     treeSeparator,
     dissolveTree,
     deleteSubtree,
     closeSeparator,
+    closeCurrent,
     closeBelow,
     closeAbove,
     closeSameSite,
@@ -246,6 +256,7 @@ export function createTabContextMenu(
     removeFromGroup.disabled = false;
     groupSameSite.hidden = !context.canQuickGroupSameSite;
     groupAll.hidden = !context.canGroupAll;
+    ungroupAll.hidden = !context.canUngroupAll;
     closeBelow.hidden = !context.canCloseBelow;
     closeAbove.hidden = context.canCloseAbove !== true;
     openAllShortcuts.hidden = context.canOpenAllShortcuts !== true;
@@ -382,8 +393,15 @@ export function createTabContextMenu(
     }
     let command: TabContextCommand;
     switch (button.dataset.menuAction) {
+      case "new-tab":
+        command = { action: "new-tab" };
+        break;
       case "duplicate":
         command = { action: "duplicate", tabId: openTabId };
+        break;
+      case "ungroup-all":
+      case "close-current":
+        command = { action: button.dataset.menuAction, tabId: openTabId };
         break;
       case "set-pinned":
         command = {

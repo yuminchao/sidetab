@@ -6,6 +6,7 @@ import {
 } from "./tab-group-model";
 
 export type TabGroupContextCommand =
+  | { action: "sleep"; groupId: number }
   | { action: "new-tab"; groupId: number }
   | { action: "rename"; groupId: number }
   | { action: "set-color"; groupId: number; color: TabGroupColor }
@@ -53,8 +54,9 @@ export function createTabGroupContextMenu(
   separator.className = "tab-context-separator";
   separator.setAttribute("role", "separator");
   const dissolve = createItem("dissolve", "解散分组");
+  const sleep = createItem("sleep", "一键休眠");
   const closeGroup = createItem("close", "关闭分组");
-  menu.append(newTab, rename, setColor, separator, dissolve, closeGroup);
+  menu.append(newTab, rename, setColor, sleep, separator, dissolve, closeGroup);
   elements.document.body.append(menu, submenu);
   const scrollContainer = elements.list.parentElement ?? elements.list;
 
@@ -159,7 +161,7 @@ export function createTabGroupContextMenu(
     returnFocus = row.querySelector<HTMLElement>(".tab-group-main") ?? row;
     row.dataset.contextSelected = "true";
     contextSelectedRow = row;
-    for (const button of [newTab, rename, setColor, dissolve, closeGroup]) button.disabled = false;
+    for (const button of [newTab, rename, setColor, sleep, dissolve, closeGroup]) button.disabled = false;
     closeGroup.hidden = !callbacks.canCloseGroup(group.id);
 
     normalizeSeparator();
@@ -209,6 +211,7 @@ export function createTabGroupContextMenu(
     const action = button.dataset.groupMenuAction;
     if (
       action !== "new-tab"
+      && action !== "sleep"
       && action !== "rename"
       && action !== "dissolve"
       && action !== "close"

@@ -873,6 +873,19 @@ describe("tab renderer", () => {
     }
   });
 
+  it("keeps surviving rows connected and focused when an earlier tab is deleted", () => {
+    const renderer = createTabRenderer({ list, empty });
+    renderer.render([tabItem({ id: 1 }), tabItem({ id: 2 }), tabItem({ id: 3 })]);
+    const survivor = list.children[1] as HTMLElement;
+    const button = survivor.querySelector<HTMLButtonElement>(".tab-main")!;
+    button.focus();
+    const insert = vi.spyOn(list, "insertBefore");
+    renderer.render([tabItem({ id: 2 }), tabItem({ id: 3 })]);
+    expect(document.activeElement).toBe(button);
+    expect(insert).not.toHaveBeenCalled();
+    expect(list.firstElementChild).toBe(survivor);
+  });
+
   it("adds and removes only the changed keyed rows", () => {
     const replaceChildren = vi.spyOn(list, "replaceChildren");
     const renderer = createTabRenderer({ list, empty });

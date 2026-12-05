@@ -67,6 +67,7 @@ describe("tab group context menu", () => {
       "new-tab",
       "rename",
       "set-color",
+      "sleep",
       "tab-context-separator",
       "dissolve",
       "close",
@@ -75,12 +76,13 @@ describe("tab group context menu", () => {
       "在分组中新建标签页",
       "重命名分组",
       "修改颜色",
+      "一键休眠",
       "解散分组",
       "关闭分组",
     ]);
     expect(document.activeElement).toBe(menu.querySelector("[data-group-menu-action='new-tab']"));
 
-    for (const action of ["new-tab", "rename", "dissolve", "close"] as const) {
+    for (const action of ["new-tab", "rename", "sleep", "dissolve", "close"] as const) {
       context(row);
       menu.querySelector<HTMLButtonElement>(`[data-group-menu-action='${action}']`)!.click();
       expect(onCommand).toHaveBeenLastCalledWith({ action, groupId: 7 });
