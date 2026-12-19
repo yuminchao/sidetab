@@ -3520,12 +3520,48 @@ describe("sidebar lifecycle", () => {
     openGroupContextMenu(7);
     fake.events.onCreated.emit(fakeTab({ id: 4, index: 2, groupId: 7 }));
     click(groupContextMenuItem("close"));
-    await flush();
+    await vi.waitFor(() => expect(fake.methods.remove).toHaveBeenCalled());
     expect(fake.methods.remove).toHaveBeenCalledTimes(1);
     expect(fake.methods.remove).toHaveBeenCalledWith([2, 3, 4]);
+    expect(fake.methods.storageSet).toHaveBeenCalledWith({
+      closedTabGroups: [expect.objectContaining({
+        title: "Work",
+        color: "blue",
+        urls: ["https://first.example/", "https://first.example/", "https://first.example/"],
+      })],
+    });
     expect(fake.methods.ungroup).not.toHaveBeenCalled();
     expect(fake.methods.move).not.toHaveBeenCalled();
     cleanup();
+  });
+
+  it("deletes a group only after confirmation and clears its Chrome grouping first", async () => {
+    const fake = createFakeChrome({
+      tabs: [fakeTab({ id: 2, groupId: 7 }), fakeTab({ id: 3, groupId: 8 })],
+      groups: [fakeGroup({ id: 7 }), fakeGroup({ id: 8, title: "Work" })],
+    });
+    const cleanup = await startSidebar(fake);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      openGroupContextMenu(7);
+      click(groupContextMenuItem("delete"));
+      await flush();
+      expect(fake.methods.ungroup).not.toHaveBeenCalled();
+      expect(fake.methods.remove).not.toHaveBeenCalled();
+
+      openGroupContextMenu(7);
+      click(groupContextMenuItem("delete"));
+      await flush();
+      expect(fake.methods.ungroup).toHaveBeenCalledWith([2]);
+      expect(fake.methods.remove).toHaveBeenCalledWith([2]);
+      expect(await fake.tabGroups.query({ windowId: 10 })).toEqual([fakeGroup({ id: 8 })]);
+      expect(fake.methods.storageSet).not.toHaveBeenCalledWith({
+        closedTabGroups: expect.anything(),
+      });
+    } finally {
+      confirm.mockRestore();
+      cleanup();
+    }
   });
 
   it("flushes queued member updates before closing a group", async () => {
@@ -3541,9 +3577,33 @@ describe("sidebar lifecycle", () => {
     openGroupContextMenu(7);
     fake.events.onUpdated.emit(3, { groupId: 7 }, fakeTab({ id: 3, index: 1, groupId: 7 }));
     click(groupContextMenuItem("close"));
-    await flush();
+    await vi.waitFor(() => expect(fake.methods.remove).toHaveBeenCalledWith([2, 3]));
+    cleanup();
+  });
 
-    expect(fake.methods.remove).toHaveBeenCalledWith([2, 3]);
+  it("manually reopens a saved group in order and consumes the saved entry", async () => {
+    const fake = createFakeChrome({
+      stored: {
+        closedTabGroups: [{
+          id: "group-to-reopen",
+          title: "保存的组",
+          color: "green",
+          urls: ["https://example.com/first", "https://example.com/second"],
+        }],
+      },
+    });
+    const cleanup = await startSidebar(fake);
+    const savedGroups = document.querySelector<HTMLDetailsElement>("#closed-tab-groups")!;
+    await vi.waitFor(() => expect(savedGroups.hidden).toBe(false));
+    expect(fake.methods.create).not.toHaveBeenCalled();
+    click(savedGroups.querySelector<HTMLButtonElement>("li button")!);
+    await vi.waitFor(() => expect(savedGroups.hidden).toBe(true));
+    const [reopened] = await fake.tabGroups.query({ windowId: 10 });
+    expect(reopened).toMatchObject({ title: "保存的组", color: "green" });
+    const tabs = await fake.tabs.query({ windowId: 10, groupId: reopened!.id });
+    expect(tabs.map((tab) => tab.url)).toEqual(["https://example.com/first", "https://example.com/second"]);
+    expect(tabs.every((tab) => tab.groupId === reopened!.id)).toBe(true);
+    expect(fake.methods.storageSet).toHaveBeenCalledWith({ closedTabGroups: [] });
     cleanup();
   });
 
@@ -3598,8 +3658,9 @@ describe("sidebar lifecycle", () => {
 
     openGroupContextMenu(7);
     click(groupContextMenuItem("close"));
-    await vi.waitFor(() => expect(fake.methods.query).toHaveBeenCalledTimes(1));
-    expect(element("status-message").textContent).toContain("无法关闭标签组");
+    await vi.waitFor(() => expect(element("status-message").textContent).toContain("无法关闭标签组"));
+    expect(fake.methods.groupQuery).toHaveBeenCalledTimes(2);
+    expect(fake.methods.storageSet).toHaveBeenLastCalledWith({ closedTabGroups: [] });
     cleanup();
   });
 

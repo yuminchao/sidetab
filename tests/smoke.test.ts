@@ -16,13 +16,13 @@ function parseCsp(value: string): Record<string, string[]> {
 }
 
 describe("extension manifest", () => {
-  it("keeps the npm and extension release versions aligned at 0.12.14", () => {
+  it("keeps the npm and extension release versions aligned at 0.12.15", () => {
     const packageJson = JSON.parse(readFileSync("package.json", "utf8"));
     const packageLock = JSON.parse(readFileSync("package-lock.json", "utf8"));
-    expect(manifest.version).toBe("0.12.14");
-    expect(packageJson.version).toBe("0.12.14");
-    expect(packageLock.version).toBe("0.12.14");
-    expect(packageLock.packages[""].version).toBe("0.12.14");
+    expect(manifest.version).toBe("0.12.15");
+    expect(packageJson.version).toBe("0.12.15");
+    expect(packageLock.version).toBe("0.12.15");
+    expect(packageLock.packages[""].version).toBe("0.12.15");
   });
 
   it("records the 0.10.4 context actions and visual refinements release", () => {
@@ -189,16 +189,18 @@ describe("extension manifest", () => {
     }
   });
 
-  it("records the 0.12.14 update release first", () => {
+  it("records the 0.12.15 update release first", () => {
     const updateLog = readFileSync("update.log", "utf8");
     const nextVersion = updateLog.search(/\r?\n(?=\d+\.\d+\.\d+\r?$)/m);
     const currentRelease = nextVersion === -1 ? updateLog : updateLog.slice(0, nextVersion);
 
-    expect(updateLog.split(/\r?\n/, 1)[0]).toBe("0.12.14");
+    expect(updateLog.split(/\r?\n/, 1)[0]).toBe("0.12.15");
     for (const detail of [
-      "标签页右键菜单",
-      "第一项",
+      "分组右键菜单",
       "新建标签页",
+      "关闭标签组",
+      "手动重新打开",
+      "删除标签组",
     ]) {
       expect(currentRelease).toContain(detail);
     }

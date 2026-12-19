@@ -12,7 +12,7 @@ SideTab Lite 是一个 Chrome 侧边栏标签页管理扩展。它支持切换�
 
 也可以按 `Alt+V` 打开扩展侧边栏；若快捷键被其他扩展占用，可在 `chrome://extensions/shortcuts` 中重新分配。
 
-`release/sidetab-lite-0.12.14.zip` 用于上传 Chrome Web Store 或传递构建产物。Chrome 通常不能直接双击 ZIP 安装扩展；本地测试请加载已解压的 `dist` 目录。
+`release/sidetab-lite-0.12.15.zip` 用于上传 Chrome Web Store 或传递构建产物。Chrome 通常不能直接双击 ZIP 安装扩展；本地测试请加载已解压的 `dist` 目录。
 
 0.12.8 发布重点：右键菜单隐藏当前不可执行项，支持将当前网页加入收藏夹；侧边栏与网页悬浮球在本地无结果时可使用浏览器默认搜索引擎，并以来源胶囊区分收藏夹和历史记录。
 

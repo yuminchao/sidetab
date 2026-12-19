@@ -11,7 +11,8 @@ export type TabGroupContextCommand =
   | { action: "rename"; groupId: number }
   | { action: "set-color"; groupId: number; color: TabGroupColor }
   | { action: "dissolve"; groupId: number }
-  | { action: "close"; groupId: number };
+  | { action: "close"; groupId: number }
+  | { action: "delete"; groupId: number };
 
 const COLOR_LABELS: Readonly<Record<TabGroupColor, string>> = {
   grey: "灰色",
@@ -45,7 +46,7 @@ export function createTabGroupContextMenu(
   submenu.setAttribute("role", "menu");
   submenu.hidden = true;
 
-  const newTab = createItem("new-tab", "在分组中新建标签页");
+  const newTab = createItem("new-tab", "新建标签页");
   const rename = createItem("rename", "重命名分组");
   const setColor = createItem("set-color", "修改颜色");
   setColor.setAttribute("aria-haspopup", "menu");
@@ -55,8 +56,9 @@ export function createTabGroupContextMenu(
   separator.setAttribute("role", "separator");
   const dissolve = createItem("dissolve", "解散分组");
   const sleep = createItem("sleep", "一键休眠");
-  const closeGroup = createItem("close", "关闭分组");
-  menu.append(newTab, rename, setColor, sleep, separator, dissolve, closeGroup);
+  const closeGroup = createItem("close", "关闭标签组");
+  const deleteGroup = createItem("delete", "删除标签组");
+  menu.append(newTab, rename, setColor, sleep, separator, dissolve, closeGroup, deleteGroup);
   elements.document.body.append(menu, submenu);
   const scrollContainer = elements.list.parentElement ?? elements.list;
 
@@ -161,8 +163,9 @@ export function createTabGroupContextMenu(
     returnFocus = row.querySelector<HTMLElement>(".tab-group-main") ?? row;
     row.dataset.contextSelected = "true";
     contextSelectedRow = row;
-    for (const button of [newTab, rename, setColor, sleep, dissolve, closeGroup]) button.disabled = false;
-    closeGroup.hidden = !callbacks.canCloseGroup(group.id);
+    const hasMembers = callbacks.canCloseGroup(group.id);
+    closeGroup.hidden = !hasMembers;
+    deleteGroup.hidden = !hasMembers;
 
     normalizeSeparator();
     menu.hidden = false;
@@ -215,6 +218,7 @@ export function createTabGroupContextMenu(
       && action !== "rename"
       && action !== "dissolve"
       && action !== "close"
+      && action !== "delete"
     ) return;
     const command: TabGroupContextCommand = { action, groupId: openGroupId };
     close();

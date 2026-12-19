@@ -21,6 +21,7 @@ import { createTabDragController } from "./tab-drag-controller";
 import { subscribeToTabEvents } from "./tab-events";
 import { bufferStartupTabEvents } from "./startup-tab-events";
 import { createTabGroupActions } from "./tab-group-actions";
+import { createClosedTabGroups } from "./closed-tab-groups";
 import { discardTabGroup } from "./tab-group-sleep";
 import { createTabGroupContextMenu } from "./tab-group-context-menu";
 import { createTabGroupDialog } from "./tab-group-dialog";
@@ -217,6 +218,7 @@ async function startSidebarInternal(
   let active = true;
   const recentlyClosed = createRecentlyClosedTabController(deps.sessions);
   let currentWindowId: number | undefined;
+  let currentWindowIncognito = false;
   let unsubscribeTabs: () => void = () => undefined;
   let unsubscribeGroups: () => void = () => undefined;
   let startupEvents: ReturnType<typeof bufferStartupTabEvents> | undefined;
@@ -1254,6 +1256,17 @@ async function startSidebarInternal(
     }
   };
 
+  const closedTabGroups = createClosedTabGroups(
+    { document: deps.document, after: elements.newTabButton },
+    {
+      storage: deps.storage,
+      tabs: deps.tabs,
+      tabGroups: deps.tabGroups,
+      getWindowId: () => currentWindowIncognito ? undefined : currentWindowId,
+      runOperation: runTabOperation,
+    },
+  );
+
   const groupRenameDialog = createTabGroupRenameDialog(
     {
       dialog: elements.groupRenameDialog,
@@ -1318,14 +1331,36 @@ async function startSidebarInternal(
             groupActions.setColor(group.id, command.color)).catch(() => undefined);
           return;
         }
-        if (command.action === "close") {
+        if (command.action === "close" || command.action === "delete") {
+          if (
+            command.action === "delete"
+            && !deps.document.defaultView!.confirm("确定删除这个标签组并关闭组内标签页？")
+          ) return;
           tabUpdateScheduler?.flushNow();
-          const tabIds = tabStore.list()
-            .filter((tab) => tab.groupId === group.id)
-            .map((tab) => tab.id);
-          if (tabIds.length === 0) return;
-          void executeGroupCommand(group.id, () => groupActions.close(tabIds))
-            .catch(() => undefined);
+          const tabs = tabStore.list();
+          const members = tabs.filter((tab) => tab.groupId === group.id);
+          if (members.length === 0) return;
+          const close = async (): Promise<void> => {
+            if (tabs.length === members.length) {
+              await deps.tabs.create({ windowId: group.windowId, active: true });
+            }
+            let tabIds = members.map((tab) => tab.id);
+            if (command.action === "delete") {
+              await groupActions.dissolve(tabIds);
+              const remaining = await deps.tabs.query({ windowId: group.windowId });
+              const detached = new Set(remaining.filter((tab) =>
+                tab.windowId === group.windowId && tab.groupId === TAB_GROUP_ID_NONE
+              ).map((tab) => tab.id));
+              if (remaining.some((tab) => tab.groupId === group.id)) {
+                throw new Error("Chrome 未删除该标签组");
+              }
+              tabIds = tabIds.filter((tabId) => detached.has(tabId));
+            }
+            await groupActions.close(tabIds);
+          };
+          void executeGroupCommand(group.id, () => command.action === "close"
+            ? closedTabGroups.close(group, members, close)
+            : close()).catch(() => undefined);
           return;
         }
         const tabIds = tabStore.list()
@@ -1612,6 +1647,7 @@ async function startSidebarInternal(
     contextMenu.destroy();
     groupContextMenu?.destroy();
     groupContextMenu = undefined;
+    closedTabGroups.destroy();
     recentlyClosed.destroy();
     groupDialog.close();
     groupDialog.destroy();
@@ -2188,6 +2224,8 @@ async function startSidebarInternal(
     reportStartupTiming("window-snapshot");
 
     currentWindowId = windowId;
+    currentWindowIncognito = currentWindow.incognito === true;
+    closedTabGroups.loadAfterFirstRender();
     const roleLoadRevision = roleRevision;
     void smartGroupSessionStore.load(windowId).then((state) => {
       if (!active || currentWindowId !== windowId || roleRevision !== roleLoadRevision) return;
